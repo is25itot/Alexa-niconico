@@ -7,6 +7,7 @@ import os
 import re
 import sys
 import time
+import unicodedata
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -86,8 +87,41 @@ UPLOADER_TIMEOUT = 1.5                                          # 投稿者名�
 uploader_cache = {}      # 動画ID -> 投稿者名
 uploader_skip_until = 0.0  # 問い合わせが全滅したとき、この時刻まで問い合わせない
 search_cache = {}  # (キーワード, 件数) -> (時刻, 結果)
+FUZZY_TTL = 3600
+fuzzy_cache = {}  # 検索語 -> (時刻, 見つかった動画のリスト)
 search_lock = asyncio.Lock()
 last_search = 0.0
+
+
+def norm_text(s: str) -> str:
+    """比較用: 全角半角をそろえ、記号やスペースを取り除く(音声入力で「・」が抜けるため)"""
+    s = unicodedata.normalize("NFKC", s).lower()
+    return "".join(ch for ch in s if ch.isalnum())
+
+
+async def fuzzy_search(q: str):
+    """音声入力で「・」などが抜けた検索語の救済。
+    検索語の前の数文字と後ろの数文字を別々の語にしてAND検索し(記号をまたがない部分なら一致する)、
+    記号を除いた形で検索語をタイトルに含む動画だけを残す。見つからなければ []"""
+    nq = norm_text(q)
+    if len(nq) < 5:
+        return []
+    await asyncio.sleep(0.5)
+
+    async def attempt(k):
+        if len(nq) < 2 * k:
+            return []
+        try:
+            data = await asyncio.to_thread(snapshot_search, f"{nq[:k]} {nq[-k:]}", 100)
+        except Exception:
+            return []
+        return [d for d in data.get("data", [])
+                if nq in norm_text(html.unescape(d.get("title") or ""))]
+
+    for found in await asyncio.gather(attempt(3), attempt(2)):   # 3文字ずつ → 2文字ずつ
+        if found:
+            return found
+    return []
 
 
 def check_video_id(video_id: str) -> str:
@@ -260,7 +294,18 @@ async def search(q: str = "", limit: int = 10, offset: int = 0, prefetch: int = 
                 await asyncio.sleep(wait)
             last_search = time.time()
             try:
-                data = await asyncio.to_thread(snapshot_search, q, limit, offset, days, exact)
+                hit = fuzzy_cache.get(q)
+                if hit and time.time() - hit[0] < FUZZY_TTL:
+                    # 前に救済で見つけた検索語: 2ページ目以降(エンドレス再生)も、ここから返す
+                    data = {"data": hit[1][offset:offset + limit]}
+                else:
+                    data = await asyncio.to_thread(
+                        snapshot_search, q, limit, offset, days, exact)
+                    if not data.get("data") and offset == 0 and not exact and days <= 0:
+                        found = await fuzzy_search(q)
+                        if found:
+                            fuzzy_cache[q] = (time.time(), found)
+                            data = {"data": found[:limit]}
             except Exception as e:
                 raise HTTPException(status_code=502, detail=f"search failed: {e}")
         results = [
@@ -279,6 +324,12 @@ async def search(q: str = "", limit: int = 10, offset: int = 0, prefetch: int = 
 
     # ブラックリストの動画(ログインが必要な動画など)は、結果から除く
     results = [r for r in results if r["id"] not in blocked]
+
+    # 検索語を(記号を除いた形で)タイトルに含む曲を、先頭に寄せる
+    if q and not exact:
+        nq = norm_text(q)
+        if nq:
+            results = sorted(results, key=lambda r: nq not in norm_text(r["title"]))
 
     # 上位の曲は、先に取得を始めておく(Alexaの待ち時間を減らすため)
     for item in results[:max(0, min(prefetch, 3))]:
