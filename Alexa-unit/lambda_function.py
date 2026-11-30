@@ -100,6 +100,12 @@ MAX_QUEUE = 40              # キューがこれを超えたら、再生済み�
 KEEP_HISTORY = 10           # 捨てるとき、「前の曲」用に残す曲数
 RECENT_LIMIT = 100          # 直近に出した曲(重複を避ける)の記憶数
 
+# 取得待ちのとき、短い無音を流して、終わりかけに自動で再確認する
+WAIT_AUDIO_KEY = "Media/wait.mp3"
+WAIT_PREFIX = "wait|"
+WAIT_MAX_RETRY = 10         # 待機音声を続ける回数(6秒 x 10回 = 約1分)
+WAIT_CHECK_SEC = 3          # 再確認のとき、サーバーの準備を待つ秒数
+
 # ランキング(サーバー検索の期間・タグ指定で作る自作ランキング)
 RANKING_GENRES = {"総合": None, "ボーカロイド": "VOCALOID"}   # ジャンル名 -> タグ
 RANKING_TERMS = {"日間": 1, "週間": 7, "月間": 30}            # 期間名 -> 日数
@@ -344,7 +350,21 @@ def parse_song_id(token):
     if not token:
         return None
     song_id = token.split(".")[0]
+    if song_id.startswith(WAIT_PREFIX):   # 待機音声 → 本来流したい曲のid
+        song_id = song_id.split("|")[1]
     return song_id if get_song(song_id) else None
+
+
+def parse_wait_token(token):
+    """待機音声のトークンから (曲id, 何回目か) を取り出す。待機音声でなければ None"""
+    head = (token or "").split(".")[0]
+    if not head.startswith(WAIT_PREFIX):
+        return None
+    try:
+        _, song_id, retry = head.split("|")
+        return song_id, int(retry)
+    except ValueError:
+        return None
 
 
 def current_song_id(handler_input):
@@ -380,6 +400,20 @@ def build_play_directive(song_id, behavior, previous_token=None, offset=0, wait_
                 offset_in_milliseconds=offset,
                 expected_previous_token=previous_token),
             metadata=build_metadata(song_id)))
+
+
+def build_wait_directive(song_id, retry, behavior, previous_token=None):
+    """取得待ちのあいだ流す短い無音の再生指示"""
+    return PlayDirective(
+        play_behavior=behavior,
+        audio_item=AudioItem(
+            stream=Stream(
+                token="{}{}|{}.{}".format(WAIT_PREFIX, song_id, retry, uuid.uuid4().hex[:8]),
+                url=create_long_presigned_url(WAIT_AUDIO_KEY),
+                offset_in_milliseconds=0,
+                expected_previous_token=previous_token),
+            metadata=AudioItemMetadata(
+                title="準備中…", subtitle=get_song(song_id)["title"])))
 
 
 NOT_READY_SPEECH = {
@@ -428,6 +462,13 @@ def play_track(handler_input, speech, song_id, offset=0,wait_sec=PLAY_WAIT_SEC, 
                         speech_title(get_song(nxt)["title"]))
                     song_id, offset = nxt, 0
                     continue
+            if e.status == "processing":
+                # 準備中: 短い無音を流して、終わりかけに自動で再確認する
+                title = speech_title(get_song(song_id)["title"])
+                return (builder.speak("{}を準備しています。少々お待ちください。".format(title))
+                        .add_directive(build_wait_directive(
+                            song_id, 0, PlayBehavior.REPLACE_ALL))
+                        .set_should_end_session(True).response)
             # 再生指示は出さない(今流れている曲があれば、そのまま続く)
             msg = NOT_READY_SPEECH.get(e.status, "再生できませんでした。").format(
                 speech_title(get_song(song_id)["title"]))
@@ -848,6 +889,9 @@ class NearlyFinishedHandler(AbstractRequestHandler):
 
     def handle(self, handler_input):
         current_token = handler_input.request_envelope.request.token
+        wait = parse_wait_token(current_token)
+        if wait:
+            return self.handle_wait(handler_input, current_token, *wait)
         state = load_state(handler_input)
         current = parse_song_id(current_token)
         refill_radio(state, current)   # 残りが少なければ、同じキーワードの曲を足す
@@ -873,6 +917,35 @@ class NearlyFinishedHandler(AbstractRequestHandler):
                 if song_id is None or song_id == failed:
                     break
         return handler_input.response_builder.response
+
+    def handle_wait(self, handler_input, token, song_id, retry):
+        """待機音声が終わりかけ: 曲が用意できていれば予約し、まだなら待機音声を続ける"""
+        builder = handler_input.response_builder
+        state = load_state(handler_input)   # 検索で見つけた曲を読み込むため、先に呼ぶ
+        for _ in range(3):
+            if not get_song(song_id):
+                break
+            try:
+                directive = build_play_directive(
+                    song_id, PlayBehavior.ENQUEUE, previous_token=token,
+                    wait_sec=WAIT_CHECK_SEC)
+            except StreamNotReady as e:
+                if e.status == "processing" and retry < WAIT_MAX_RETRY:
+                    return builder.add_directive(build_wait_directive(
+                        song_id, retry + 1, PlayBehavior.ENQUEUE, previous_token=token)).response
+                if e.status == "error":   # 取得できない曲は飛ばして、次の曲を試す
+                    song_id = next_song(state, song_id, manual=False)
+                    retry = 0
+                    if song_id is None:
+                        break
+                    continue
+                logger.warning("待機のあとも準備できません: %s (%s)", song_id, e.status)
+                break
+            logger.info("待機から再生へ: %s", song_id)
+            response = builder.add_directive(directive).response
+            prefetch_next(handler_input, song_id)
+            return response
+        return builder.response
 
 
 class AudioPlayerEventHandler(AbstractRequestHandler):
