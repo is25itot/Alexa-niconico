@@ -93,6 +93,19 @@ search_lock = asyncio.Lock()
 last_search = 0.0
 
 
+def prune_cache(cache: dict, ttl: int, max_entries: int = 256):
+    """期限切れを削除し、上限を超えた場合は古い項目から間引く。"""
+    now = time.time()
+    expired = [key for key, value in cache.items() if now - value[0] >= ttl]
+    for key in expired:
+        cache.pop(key, None)
+    overflow = len(cache) - max_entries
+    if overflow > 0:
+        oldest = sorted(cache, key=lambda key: cache[key][0])[:overflow]
+        for key in oldest:
+            cache.pop(key, None)
+
+
 def norm_text(s: str) -> str:
     """比較用: 全角半角をそろえ、記号やスペースを取り除く(音声入力で「・」が抜けるため)"""
     s = unicodedata.normalize("NFKC", s).lower()
@@ -283,6 +296,8 @@ async def search(q: str = "", limit: int = 10, offset: int = 0, prefetch: int = 
     limit = max(1, min(limit, 20))
     offset = max(0, min(offset, 1000))
 
+    prune_cache(search_cache, SEARCH_CACHE_TTL)
+    prune_cache(fuzzy_cache, FUZZY_TTL)
     key = (q, limit, offset, days, exact)
     cached = search_cache.get(key)
     if cached and time.time() - cached[0] < SEARCH_CACHE_TTL:

@@ -45,11 +45,13 @@ LIBRARY = []
 SONGS = {}
 SONG_IDS = []
 _library_loaded_at = 0
+_LIBRARY_SEARCH_INDEX = None
 
 
 def _set_library(library):
-    global LIBRARY, SONGS, SONG_IDS
+    global LIBRARY, SONGS, SONG_IDS, _LIBRARY_SEARCH_INDEX
     LIBRARY = [dict(s, source=s.get("source", "s3")) for s in library]
+    _LIBRARY_SEARCH_INDEX = None
     SONGS = {s["id"]: s for s in LIBRARY}
     SONG_IDS = [s["id"] for s in library]
 
@@ -422,12 +424,14 @@ NOT_READY_SPEECH = {
 }
 
 
-def prefetch_next(handler_input, song_id):
-    """再生順で次の曲がサーバーの曲なら、先に用意させる(1曲だけ)"""
+def prefetch_next(handler_input, song_id, state=None):
+    """再生順で次の曲がサーバーの曲なら、先に用意させる(1曲だけ)。
+    state が渡された場合は S3 から再読込しない。"""
     if not (QUEUE_SONGS or any(s["source"] == "server" for s in LIBRARY)):
         return
     try:
-        order = load_state(handler_input)["order"]
+        state = state if state is not None else load_state(handler_input)
+        order = state["order"]
         if song_id not in order:
             return
         nxt = get_song(order[(order.index(song_id) + 1) % len(order)])
@@ -443,7 +447,7 @@ def speech_title(title):
     return xml_escape(t[:25])
 
 
-def play_track(handler_input, speech, song_id, offset=0,wait_sec=PLAY_WAIT_SEC, prefetch=True):
+def play_track(handler_input, speech, song_id, offset=0, wait_sec=PLAY_WAIT_SEC, prefetch=True, state=None):
     builder = handler_input.response_builder
     skipped = 0
     while True:
@@ -454,7 +458,8 @@ def play_track(handler_input, speech, song_id, offset=0,wait_sec=PLAY_WAIT_SEC, 
         except StreamNotReady as e:
             # 取得に失敗した曲(ログインが必要な動画など)は飛ばして、次の曲を試す(2曲まで)
             if e.status == "error" and skipped < 2:
-                nxt = next_song(load_state(handler_input), song_id, True)
+                current_state = state if state is not None else load_state(handler_input)
+                nxt = next_song(current_state, song_id, True)
                 if nxt and nxt != song_id:
                     skipped += 1
                     speech = "取得できない曲があったので、{}を再生します。".format(
@@ -475,7 +480,7 @@ def play_track(handler_input, speech, song_id, offset=0,wait_sec=PLAY_WAIT_SEC, 
     if speech:
         builder.speak(speech)
     if prefetch:
-        prefetch_next(handler_input, song_id)
+        prefetch_next(handler_input, song_id, state=state)
     return builder.add_directive(directive).set_should_end_session(True).response
 
 
@@ -526,27 +531,48 @@ def split_favorite(query):
 
 
 def search_songs(query):
+    """ローカル曲リストを検索する。曲名・別名・タグの正規化結果は再利用する。"""
+    global _LIBRARY_SEARCH_INDEX
     q = normalize(query)
     if not q:
         return []
+
+    if _LIBRARY_SEARCH_INDEX is None:
+        _LIBRARY_SEARCH_INDEX = []
+        for song in LIBRARY:
+            names = [normalize(name) for name in
+                     [song["title"]] + song.get("aliases", []) + song.get("tags", [])]
+            _LIBRARY_SEARCH_INDEX.append((song["id"], names))
+
     scored = []
-    for song in LIBRARY:
-        names = [normalize(n) for n in
-                [song["title"]] + song.get("aliases", []) + song.get("tags", [])]
+    for song_id, names in _LIBRARY_SEARCH_INDEX:
         if q in names:
             score = 3          # 完全一致
-        elif any(q in n for n in names):
+        elif any(q in name for name in names):
             score = 2          # キーワードを含む
-        elif any(n and n in q for n in names):
+        elif any(name and name in q for name in names):
             score = 1          # 曲名がキーワードの中に含まれる
         else:
             continue
-        scored.append((score, song["id"]))
-    scored.sort(key=lambda x: -x[0])
+        scored.append((score, song_id))
+
     if not scored:
         return []
-    top = scored[0][0]
-    return [sid for score, sid in scored if score == top]   # 最高点の曲だけを返す
+    top_score = max(score for score, _ in scored)
+    return [song_id for score, song_id in scored if score == top_score]
+
+
+def play_local_matches(handler_input, state, hits):
+    """ローカル曲の検索結果を再生キュー先頭に設定して再生する。"""
+    rest = [song_id for song_id in make_order(state["shuffle"]) if song_id not in hits]
+    state["songs"], state["base"], state["radio"] = {}, None, None
+    state["order"] = hits + rest
+    save_state(handler_input, state)
+
+    title = SONGS[hits[0]]["title"]
+    speech = ("{}を再生します。".format(title) if len(hits) == 1 else
+              "{}曲見つかりました。{}から再生します。".format(len(hits), title))
+    return play_track(handler_input, speech, hits[0], state=state)
 
 
 def format_count(n):
@@ -665,7 +691,7 @@ class StartPlaybackHandler(AbstractRequestHandler):
         reset_to_library(state)
         save_state(handler_input, state)
         speech = "シャッフルで再生します。" if state["shuffle"] else "再生します。"
-        return play_track(handler_input, speech, state["order"][0])
+        return play_track(handler_input, speech, state["order"][0], state=state)
 
 
 class RankingPlayIntentHandler(AbstractRequestHandler):
@@ -700,7 +726,7 @@ class RankingPlayIntentHandler(AbstractRequestHandler):
         save_state(handler_input, state)
         speech = "{}の{}ランキングを、{}から再生します。".format(
             genre, term, speech_title(found[0]["title"]))
-        return play_track(handler_input, speech, ids[0], wait_sec=SEARCH_PLAY_WAIT_SEC, prefetch=False)
+        return play_track(handler_input, speech, ids[0], wait_sec=SEARCH_PLAY_WAIT_SEC, prefetch=False, state=state)
 
 
 class SearchPlayIntentHandler(AbstractRequestHandler):
@@ -729,45 +755,23 @@ class SearchPlayIntentHandler(AbstractRequestHandler):
             # 「お気に入りを流して」→ お気に入り全曲
             reset_to_library(state)
             save_state(handler_input, state)
-            return play_track(handler_input, "お気に入りを再生します。", state["order"][0])
+            return play_track(handler_input, "お気に入りを再生します。", state["order"][0], state=state)
 
         # 「音楽をかけて」のような一般的な言葉は、全曲再生にする
         if normalize(query) in GENERIC_WORDS:
             reset_to_library(state)
             save_state(handler_input, state)
-            return play_track(handler_input, "再生します。", state["order"][0])
+            return play_track(handler_input, "再生します。", state["order"][0], state=state)
 
+        hits = search_songs(query)
         if is_fav:
-            hits = search_songs(query)
             if not hits:
                 return elicit_query(
                     builder, "お気に入りに{}はありませんでした。もう一度、曲名を言ってください。".format(query))
-            # 見つかった曲を先頭に、残りの曲をそのあとに並べる
-            rest = [s for s in make_order(state["shuffle"]) if s not in hits]
-            state["songs"], state["base"], state["radio"] = {}, None, None
-            state["order"] = hits + rest
-            save_state(handler_input, state)
-
-            title = SONGS[hits[0]]["title"]
-            if len(hits) == 1:
-                speech = "{}を再生します。".format(title)
-            else:
-                speech = "{}曲見つかりました。{}から再生します。".format(len(hits), title)
-            return play_track(handler_input, speech, hits[0])
+            return play_local_matches(handler_input, state, hits)
 
         if hits:
-            # 見つかった曲を先頭に、残りの曲をそのあとに並べる
-            rest = [s for s in make_order(state["shuffle"]) if s not in hits]
-            state["songs"], state["base"] = {}, None
-            state["order"] = hits + rest
-            save_state(handler_input, state)
-
-            title = SONGS[hits[0]]["title"]
-            if len(hits) == 1:
-                speech = "{}を再生します。".format(title)
-            else:
-                speech = "{}曲見つかりました。{}から再生します。".format(len(hits), title)
-            return play_track(handler_input, speech, hits[0])
+            return play_local_matches(handler_input, state, hits)
 
         # 曲リストになければ、サーバー(ニコニコ)で検索する
         try:
@@ -790,7 +794,7 @@ class SearchPlayIntentHandler(AbstractRequestHandler):
         speech = "{}から再生します。".format(speech_title(found[0]["title"]))
         # 上位の曲は、サーバーが検索の時点で先に取得し始めている
         return play_track(handler_input, speech, ids[0],
-                            wait_sec=SEARCH_PLAY_WAIT_SEC, prefetch=False)
+                            wait_sec=SEARCH_PLAY_WAIT_SEC, prefetch=False, state=state)
 
 
 class ResumeIntentHandler(AbstractRequestHandler):
@@ -808,7 +812,7 @@ class ResumeIntentHandler(AbstractRequestHandler):
             offset = 0   # 待機音声の途中からは再開しない
         else:
             offset = audio.offset_in_milliseconds or 0
-        return play_track(handler_input, None, song_id, offset=offset)
+        return play_track(handler_input, None, song_id, offset=offset, state=state)
 
 
 class StopHandler(AbstractRequestHandler):
@@ -835,7 +839,7 @@ class NextIntentHandler(AbstractRequestHandler):
         refill_radio(state, current)
         song_id = next_song(state, current, manual=True)
         save_state(handler_input, state)
-        return play_track(handler_input, None, song_id)
+        return play_track(handler_input, None, song_id, state=state)
 
 
 class PreviousIntentHandler(AbstractRequestHandler):
@@ -845,7 +849,7 @@ class PreviousIntentHandler(AbstractRequestHandler):
     def handle(self, handler_input):
         state = load_state(handler_input)
         song_id = prev_song(state, current_song_id(handler_input))
-        return play_track(handler_input, None, song_id)
+        return play_track(handler_input, None, song_id, state=state)
 
 
 class PlaybackModeHandler(AbstractRequestHandler):
@@ -917,7 +921,7 @@ class NearlyFinishedHandler(AbstractRequestHandler):
                     wait_sec=ENQUEUE_WAIT_SEC)
                 logger.info("NearlyFinished: %s -> %s", current_token, song_id)
                 response = handler_input.response_builder.add_directive(directive).response
-                prefetch_next(handler_input, song_id)   # さらにその次の曲を先読みする
+                prefetch_next(handler_input, song_id, state=state)   # さらにその次の曲を先読みする
                 return response
             except StreamNotReady as e:
                 logger.warning("次の曲を予約できません: %s (%s)", song_id, e.status)
@@ -953,7 +957,7 @@ class NearlyFinishedHandler(AbstractRequestHandler):
                 break
             logger.info("待機から再生へ: %s", song_id)
             response = builder.add_directive(directive).response
-            prefetch_next(handler_input, song_id)
+            prefetch_next(handler_input, song_id, state=state)
             return response
         return builder.response
 
