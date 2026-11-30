@@ -1054,6 +1054,7 @@ sb.add_request_handler(PreviousIntentHandler())
 sb.add_request_handler(PlaybackModeHandler())
 sb.add_request_handler(NearlyFinishedHandler())
 sb.add_request_handler(AudioPlayerEventHandler())
+sb.add_request_handler(HelpHandler())
 sb.add_request_handler(SessionEndedRequestHandler())
 sb.add_exception_handler(CatchAllExceptionHandler())
 
