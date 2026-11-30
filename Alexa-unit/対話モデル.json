@@ -78,6 +78,21 @@
                     ]
                 },
                 {
+                    "name": "RankingPlayIntent",
+                    "slots": [
+                        {"name": "genre", "type": "RankingGenreType"},
+                        {"name": "term", "type": "RankingTermType"}
+                    ],
+                    "samples": [
+                        "ランキングを流して",
+                        "ランキングを再生して",
+                        "{genre} のランキングを流して",
+                        "{term} のランキングを流して",
+                        "{genre} の {term} ランキングを流して",
+                        "{term} の {genre} ランキングを流して"
+                    ]
+                },
+                {
                     "name": "AMAZON.ShuffleOnIntent",
                     "samples": []
                 },
@@ -95,6 +110,20 @@
                 }
             ],
             "types": [
+                {
+                    "name": "RankingGenreType",
+                    "values": [
+                        {"name": {"value": "総合", "synonyms": ["全体", "すべて", "全部"]}}
+                    ]
+                },
+                {
+                    "name": "RankingTermType",
+                    "values": [
+                        {"name": {"value": "日間", "synonyms": ["今日", "一日", "日刊", "デイリー"]}},
+                        {"name": {"value": "週間", "synonyms": ["今週", "週刊", "ウィークリー"]}},
+                        {"name": {"value": "月間", "synonyms": ["今月", "月刊", "マンスリー"]}}
+                    ]
+                }
             ]
         },
         "dialog": {
