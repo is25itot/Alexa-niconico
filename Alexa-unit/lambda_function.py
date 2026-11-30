@@ -264,6 +264,7 @@ def load_state(handler_input):
         logger.info("状態を読み込めませんでした(初回の可能性): %s", e)
         state = {}
     state.setdefault("shuffle", False)
+    state.setdefault("loop", "off")  # off / all / one
     state.setdefault("songs", {})     # 検索で見つけた曲の情報 {id: {...}}
     state.setdefault("radio", None)   # エンドレス再生の情報(キーワードなど)
     # 曲リストを変更した場合などは、再生順を作り直す
@@ -656,6 +657,7 @@ class SearchPlayIntentHandler(AbstractRequestHandler):
         ids = [s["id"] for s in found]
         state["songs"] = {s["id"]: s for s in found}
         state["base"] = ids
+        state["order"] = make_order(state["shuffle"], first=ids[0], ids=ids)
         state["radio"] = {"q": query, "used": [0], "recent": ids}   # 以降、このキーワードの曲を足し続ける
         save_state(handler_input, state)
         speech = "{}から再生します。".format(speech_title(found[0]["title"]))
