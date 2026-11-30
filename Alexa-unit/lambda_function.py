@@ -1,3 +1,4 @@
+import datetime
 import hashlib
 import json
 import logging
@@ -6,10 +7,10 @@ import random
 import re
 import time
 import unicodedata
-import urllib.request
 import urllib.parse
+import urllib.request
 import uuid
-import datetime
+from xml.sax.saxutils import escape as xml_escape
 
 import boto3
 from ask_sdk_core.dispatch_components import (
@@ -21,7 +22,7 @@ from ask_sdk_model.dialog import ElicitSlotDirective
 from ask_sdk_model.interfaces.audioplayer import (
     AudioItem, AudioItemMetadata, PlayBehavior, PlayDirective, StopDirective, Stream)
 from ask_sdk_model.interfaces.display import Image, ImageInstance
-from xml.sax.saxutils import escape as xml_escape
+
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
@@ -92,7 +93,7 @@ SEARCH_TIMEOUT = 4          # 検索APIを待つ秒数
 SEARCH_PLAY_WAIT_SEC = 2    # 検索のあと、最初の曲の準備を待つ秒数
 
 # エンドレス再生(検索したキーワードの曲を、キューの残りが少なくなるたびに足していく)
-RADIO_PAGE_SIZE = 10        # 1回に足す曲数(= SEARCH_LIMIT)
+RADIO_PAGE_SIZE = SEARCH_LIMIT        # 1回に足す曲数(= SEARCH_LIMIT)
 RADIO_POOL_PAGES = 20       # 再生数の多い上位 10曲 x 20ページ = 200曲 から選ぶ
 REFILL_THRESHOLD = 3        # 現在の曲のあとに残る曲が、これ以下になったら足す
 REFILL_TIMEOUT = 3          # 足すときの検索を待つ秒数
@@ -417,7 +418,6 @@ def build_wait_directive(song_id, retry, behavior, previous_token=None):
 
 
 NOT_READY_SPEECH = {
-    "processing": "{}を準備しています。少ししてから、もう一度言ってください。",
     "error": "{}は取得できませんでした。",
     "unreachable": "サーバーに接続できません。",
 }
@@ -527,8 +527,6 @@ def split_favorite(query):
 
 
 def search_songs(query):
-    """キーワードに合う曲のidを、近い順に返す。
-    将来、サーバーで検索するときは、この関数を差し替える"""
     q = normalize(query)
     if not q:
         return []
@@ -745,10 +743,19 @@ class SearchPlayIntentHandler(AbstractRequestHandler):
             if not hits:
                 return elicit_query(
                     builder, "お気に入りに{}はありませんでした。もう一度、曲名を言ってください。".format(query))
-        else:
-            hits = []   # 通常の検索は、お気に入りを見ずにサーバーで検索する
+            # 見つかった曲を先頭に、残りの曲をそのあとに並べる
+            rest = [s for s in make_order(state["shuffle"]) if s not in hits]
+            state["songs"], state["base"], state["radio"] = {}, None, None
+            state["order"] = hits + rest
+            save_state(handler_input, state)
 
-        hits = search_songs(query)
+            title = SONGS[hits[0]]["title"]
+            if len(hits) == 1:
+                speech = "{}を再生します。".format(title)
+            else:
+                speech = "{}曲見つかりました。{}から再生します。".format(len(hits), title)
+            return play_track(handler_input, speech, hits[0])
+
         if hits:
             # 見つかった曲を先頭に、残りの曲をそのあとに並べる
             rest = [s for s in make_order(state["shuffle"]) if s not in hits]
@@ -798,6 +805,11 @@ class ResumeIntentHandler(AbstractRequestHandler):
         if song_id is None:
             song_id = state["order"][0]
             offset = 0
+        elif parse_wait_token(audio.token):
+            offset = 0   # 待機音声の途中からは再開しない
+        else:
+            offset = audio.offset_in_milliseconds or 0
+        return play_track(handler_input, None, song_id, offset=offset)
 
 
 class StopHandler(AbstractRequestHandler):
@@ -910,11 +922,10 @@ class NearlyFinishedHandler(AbstractRequestHandler):
                 return response
             except StreamNotReady as e:
                 logger.warning("次の曲を予約できません: %s (%s)", song_id, e.status)
-                if e.status != "error":   # 準備中・接続不可なら、予約せず終了
-                    break
-                failed = song_id          # 取得に失敗した曲は飛ばして、その次へ
-                song_id = next_song(state, failed, manual=False)
-                if song_id is None or song_id == failed:
+                if e.status == "processing":   # 準備中なら、待機音声をはさんで再確認する
+                    return handler_input.response_builder.add_directive(
+                        build_wait_directive(song_id, 0, PlayBehavior.ENQUEUE, previous_token=current_token)).response
+                if e.status != "error":   # 接続不可なら、予約せず終了
                     break
         return handler_input.response_builder.response
 
@@ -983,11 +994,12 @@ class CatchAllExceptionHandler(AbstractExceptionHandler):
 
 class HelpHandler(AbstractRequestHandler):
     def can_handle(self, handler_input):
-        return is_intent_name("AMAZON.HelpIntent")(handler_input)
+        return any(is_intent_name(n)(handler_input) for n in (
+            "AMAZON.HelpIntent", "AMAZON.NavigateHomeIntent"))
 
     def handle(self, handler_input):
         return (handler_input.response_builder
-                .speak("曲名を言って再生したり、次の曲、シャッフル、ループなどを言えます。曲を流すときは、音楽をかけて、と言ってください。")
+                .speak("ニコプレーヤーで、曲名やキーワードを言うと、ニコニコ動画から探して流し続けます。ボーカロイドの週間ランキングを流して、のようにも言えます。次の曲、シャッフル、ループも使えます。")
                 .set_should_end_session(False).response)
 
 
