@@ -100,6 +100,16 @@ MAX_QUEUE = 40              # キューがこれを超えたら、再生済み�
 KEEP_HISTORY = 10           # 捨てるとき、「前の曲」用に残す曲数
 RECENT_LIMIT = 100          # 直近に出した曲(重複を避ける)の記憶数
 
+# 取得待ちのとき、短い無音を流して、終わりかけに自動で再確認する
+WAIT_AUDIO_KEY = "Media/wait.mp3"
+WAIT_PREFIX = "wait|"
+WAIT_MAX_RETRY = 10         # 待機音声を続ける回数(6秒 x 10回 = 約1分)
+WAIT_CHECK_SEC = 3          # 再確認のとき、サーバーの準備を待つ秒数
+
+# ランキング(サーバー検索の期間・タグ指定で作る自作ランキング)
+RANKING_GENRES = {"総合": None, "ボーカロイド": "VOCALOID"}   # ジャンル名 -> タグ
+RANKING_TERMS = {"日間": 1, "週間": 7, "月間": 30}            # 期間名 -> 日数
+
 _server_cfg = None
 _server_cfg_loaded_at = 0
 
@@ -340,7 +350,21 @@ def parse_song_id(token):
     if not token:
         return None
     song_id = token.split(".")[0]
+    if song_id.startswith(WAIT_PREFIX):   # 待機音声 → 本来流したい曲のid
+        song_id = song_id.split("|")[1]
     return song_id if get_song(song_id) else None
+
+
+def parse_wait_token(token):
+    """待機音声のトークンから (曲id, 何回目か) を取り出す。待機音声でなければ None"""
+    head = (token or "").split(".")[0]
+    if not head.startswith(WAIT_PREFIX):
+        return None
+    try:
+        _, song_id, retry = head.split("|")
+        return song_id, int(retry)
+    except ValueError:
+        return None
 
 
 def current_song_id(handler_input):
@@ -376,6 +400,20 @@ def build_play_directive(song_id, behavior, previous_token=None, offset=0, wait_
                 offset_in_milliseconds=offset,
                 expected_previous_token=previous_token),
             metadata=build_metadata(song_id)))
+
+
+def build_wait_directive(song_id, retry, behavior, previous_token=None):
+    """取得待ちのあいだ流す短い無音の再生指示"""
+    return PlayDirective(
+        play_behavior=behavior,
+        audio_item=AudioItem(
+            stream=Stream(
+                token="{}{}|{}.{}".format(WAIT_PREFIX, song_id, retry, uuid.uuid4().hex[:8]),
+                url=create_long_presigned_url(WAIT_AUDIO_KEY),
+                offset_in_milliseconds=0,
+                expected_previous_token=previous_token),
+            metadata=AudioItemMetadata(
+                title="準備中…", subtitle=get_song(song_id)["title"])))
 
 
 NOT_READY_SPEECH = {
@@ -424,6 +462,13 @@ def play_track(handler_input, speech, song_id, offset=0,wait_sec=PLAY_WAIT_SEC, 
                         speech_title(get_song(nxt)["title"]))
                     song_id, offset = nxt, 0
                     continue
+            if e.status == "processing":
+                # 準備中: 短い無音を流して、終わりかけに自動で再確認する
+                title = speech_title(get_song(song_id)["title"])
+                return (builder.speak("{}を準備しています。少々お待ちください。".format(title))
+                        .add_directive(build_wait_directive(
+                            song_id, 0, PlayBehavior.REPLACE_ALL))
+                        .set_should_end_session(True).response)
             # 再生指示は出さない(今流れている曲があれば、そのまま続く)
             msg = NOT_READY_SPEECH.get(e.status, "再生できませんでした。").format(
                 speech_title(get_song(song_id)["title"]))
@@ -471,6 +516,16 @@ def elicit_query(builder, speech):
             .set_should_end_session(False).response)
 
 
+FAVORITE_RE = re.compile(r"お気に入り(の)?")
+
+def split_favorite(query):
+    """「お気に入り」を含む検索語なら (True, 残りの語) を返す"""
+    m = FAVORITE_RE.search(query)
+    if not m:
+        return False, query
+    return True, (query[:m.start()] + query[m.end():]).strip()
+
+
 def search_songs(query):
     """キーワードに合う曲のidを、近い順に返す。
     将来、サーバーで検索するときは、この関数を差し替える"""
@@ -511,11 +566,27 @@ def make_subtitle(views, duration):
     return " / ".join(parts)
 
 
-def search_server(query, offset=0, prefetch=None, timeout=SEARCH_TIMEOUT):
+def slot_canonical(slot):
+    """スロットの値を、同義語を正規の値に直して返す。認識できなければ None"""
+    try:
+        for auth in slot.resolutions.resolutions_per_authority:
+            code = getattr(auth.status.code, "value", auth.status.code)
+            if code == "ER_SUCCESS_MATCH":
+                return auth.values[0].value.name
+    except AttributeError:
+        pass
+    return None
+
+
+def search_server(query, offset=0, prefetch=None, timeout=SEARCH_TIMEOUT, days=0, exact=False):
     """サーバー(ニコニコ)で検索して、キューに入れる曲の情報を返す。失敗したら例外"""
     params = {"q": query, "limit": SEARCH_LIMIT, "offset": offset}
     if prefetch is not None:
         params["prefetch"] = prefetch
+    if days:
+        params["days"] = days
+    if exact:
+        params["exact"] = "true"
     res = server_get("/api/search?" + urllib.parse.urlencode(params), timeout)
     songs = []
     for d in res.get("results", []):
@@ -561,7 +632,7 @@ def refill_radio(state, current_id):
     page = pick_next_page(radio, state["shuffle"])
     try:
         # 先読みはこちらで行うので、サーバーには頼まない(prefetch=0)
-        found = search_server(radio["q"], offset=page * RADIO_PAGE_SIZE, prefetch=0, timeout=REFILL_TIMEOUT)
+        found = search_server(radio["q"], offset=page * RADIO_PAGE_SIZE, prefetch=0, timeout=REFILL_TIMEOUT, days=radio.get("days", 0), exact=radio.get("exact", False))
     except Exception as e:
         logger.warning("曲を足せませんでした: %s", e)
         return False
@@ -600,6 +671,41 @@ class StartPlaybackHandler(AbstractRequestHandler):
         return play_track(handler_input, speech, state["order"][0])
 
 
+class RankingPlayIntentHandler(AbstractRequestHandler):
+    """「ボーカロイドの週間ランキングを流して」→ ランキングの曲をエンドレスで再生する"""
+    def can_handle(self, handler_input):
+        return is_intent_name("RankingPlayIntent")(handler_input)
+
+    def handle(self, handler_input):
+        slots = handler_input.request_envelope.request.intent.slots or {}
+        genre = slot_canonical(slots.get("genre")) or "総合"
+        term = slot_canonical(slots.get("term")) or "週間"
+        tag = RANKING_GENRES.get(genre)
+        days = RANKING_TERMS.get(term, 7)
+        builder = handler_input.response_builder
+
+        state = load_state(handler_input)
+        try:
+            found = search_server(tag or "", days=days, exact=bool(tag))
+        except Exception as e:
+            logger.error("ランキングの取得に失敗: %s", e)
+            return (builder.speak("検索サーバーに接続できません。")
+                    .set_should_end_session(True).response)
+        if not found:
+            return (builder.speak("{}の{}ランキングは見つかりませんでした。".format(genre, term))
+                    .set_should_end_session(True).response)
+
+        ids = [s["id"] for s in found]
+        state["songs"] = {s["id"]: s for s in found}
+        state["base"] = ids
+        state["order"] = make_order(state["shuffle"], first=ids[0], ids=ids)
+        state["radio"] = {"q": tag or "", "days": days, "exact": bool(tag), "used": [0], "recent": ids}   # 以降、同じランキングの曲を足し続ける
+        save_state(handler_input, state)
+        speech = "{}の{}ランキングを、{}から再生します。".format(
+            genre, term, speech_title(found[0]["title"]))
+        return play_track(handler_input, speech, ids[0], wait_sec=SEARCH_PLAY_WAIT_SEC, prefetch=False)
+
+
 class SearchPlayIntentHandler(AbstractRequestHandler):
     """「○○を流して」→ キーワードで曲を探して再生する"""
     def can_handle(self, handler_input):
@@ -621,11 +727,26 @@ class SearchPlayIntentHandler(AbstractRequestHandler):
 
         state = load_state(handler_input)
 
+        is_fav, query = split_favorite(query)
+        if is_fav and not query:
+            # 「お気に入りを流して」→ お気に入り全曲
+            reset_to_library(state)
+            save_state(handler_input, state)
+            return play_track(handler_input, "お気に入りを再生します。", state["order"][0])
+
         # 「音楽をかけて」のような一般的な言葉は、全曲再生にする
         if normalize(query) in GENERIC_WORDS:
             reset_to_library(state)
             save_state(handler_input, state)
             return play_track(handler_input, "再生します。", state["order"][0])
+
+        if is_fav:
+            hits = search_songs(query)
+            if not hits:
+                return elicit_query(
+                    builder, "お気に入りに{}はありませんでした。もう一度、曲名を言ってください。".format(query))
+        else:
+            hits = []   # 通常の検索は、お気に入りを見ずにサーバーで検索する
 
         hits = search_songs(query)
         if hits:
@@ -768,6 +889,9 @@ class NearlyFinishedHandler(AbstractRequestHandler):
 
     def handle(self, handler_input):
         current_token = handler_input.request_envelope.request.token
+        wait = parse_wait_token(current_token)
+        if wait:
+            return self.handle_wait(handler_input, current_token, *wait)
         state = load_state(handler_input)
         current = parse_song_id(current_token)
         refill_radio(state, current)   # 残りが少なければ、同じキーワードの曲を足す
@@ -793,6 +917,35 @@ class NearlyFinishedHandler(AbstractRequestHandler):
                 if song_id is None or song_id == failed:
                     break
         return handler_input.response_builder.response
+
+    def handle_wait(self, handler_input, token, song_id, retry):
+        """待機音声が終わりかけ: 曲が用意できていれば予約し、まだなら待機音声を続ける"""
+        builder = handler_input.response_builder
+        state = load_state(handler_input)   # 検索で見つけた曲を読み込むため、先に呼ぶ
+        for _ in range(3):
+            if not get_song(song_id):
+                break
+            try:
+                directive = build_play_directive(
+                    song_id, PlayBehavior.ENQUEUE, previous_token=token,
+                    wait_sec=WAIT_CHECK_SEC)
+            except StreamNotReady as e:
+                if e.status == "processing" and retry < WAIT_MAX_RETRY:
+                    return builder.add_directive(build_wait_directive(
+                        song_id, retry + 1, PlayBehavior.ENQUEUE, previous_token=token)).response
+                if e.status == "error":   # 取得できない曲は飛ばして、次の曲を試す
+                    song_id = next_song(state, song_id, manual=False)
+                    retry = 0
+                    if song_id is None:
+                        break
+                    continue
+                logger.warning("待機のあとも準備できません: %s (%s)", song_id, e.status)
+                break
+            logger.info("待機から再生へ: %s", song_id)
+            response = builder.add_directive(directive).response
+            prefetch_next(handler_input, song_id)
+            return response
+        return builder.response
 
 
 class AudioPlayerEventHandler(AbstractRequestHandler):
@@ -881,6 +1034,7 @@ sb.add_global_request_interceptor(LibraryInterceptor())
 sb.add_global_request_interceptor(DebugInterceptor())
 sb.add_request_handler(StartPlaybackHandler())
 sb.add_request_handler(SearchPlayIntentHandler())
+sb.add_request_handler(RankingPlayIntentHandler())
 sb.add_request_handler(ResumeIntentHandler())
 sb.add_request_handler(StopHandler())
 sb.add_request_handler(NextIntentHandler())
