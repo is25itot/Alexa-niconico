@@ -471,6 +471,16 @@ def elicit_query(builder, speech):
             .set_should_end_session(False).response)
 
 
+FAVORITE_RE = re.compile(r"お気に入り(の)?")
+
+def split_favorite(query):
+    """「お気に入り」を含む検索語なら (True, 残りの語) を返す"""
+    m = FAVORITE_RE.search(query)
+    if not m:
+        return False, query
+    return True, (query[:m.start()] + query[m.end():]).strip()
+
+
 def search_songs(query):
     """キーワードに合う曲のidを、近い順に返す。
     将来、サーバーで検索するときは、この関数を差し替える"""
@@ -621,11 +631,26 @@ class SearchPlayIntentHandler(AbstractRequestHandler):
 
         state = load_state(handler_input)
 
+        is_fav, query = split_favorite(query)
+        if is_fav and not query:
+            # 「お気に入りを流して」→ お気に入り全曲
+            reset_to_library(state)
+            save_state(handler_input, state)
+            return play_track(handler_input, "お気に入りを再生します。", state["order"][0])
+
         # 「音楽をかけて」のような一般的な言葉は、全曲再生にする
         if normalize(query) in GENERIC_WORDS:
             reset_to_library(state)
             save_state(handler_input, state)
             return play_track(handler_input, "再生します。", state["order"][0])
+
+        if is_fav:
+            hits = search_songs(query)
+            if not hits:
+                return elicit_query(
+                    builder, "お気に入りに{}はありませんでした。もう一度、曲名を言ってください。".format(query))
+        else:
+            hits = []   # 通常の検索は、お気に入りを見ずにサーバーで検索する
 
         hits = search_songs(query)
         if hits:
