@@ -86,7 +86,7 @@ PREFETCH_TOP = 2                                                # 検索のと�
 UPLOADER_TIMEOUT = 1.5                                          # 投稿者名の問い合わせを待つ秒数
 uploader_cache = {}      # 動画ID -> 投稿者名
 uploader_skip_until = 0.0  # 問い合わせが全滅したとき、この時刻まで問い合わせない
-search_cache = {}  # (キーワード, 件数) -> (時刻, 結果)
+search_cache = {}  # (キーワード, 件数, オフセット, 日数, 完全一致) -> (時刻, 結果)
 FUZZY_TTL = 3600
 fuzzy_cache = {}  # 検索語 -> (時刻, 見つかった動画のリスト)
 search_lock = asyncio.Lock()
@@ -209,7 +209,7 @@ def snapshot_search(q: str, limit: int, offset: int = 0, days: int = 0, exact: b
         ("filters[lengthSeconds][lte]", str(SEARCH_MAX_LEN)),
         ("_sort", "-viewCounter"),
         ("_limit", str(limit)),
-        ("_offset", str(offset)),      # ← 追加
+        ("_offset", str(offset)),
         ("_context", SEARCH_CONTEXT),
     ]
     if q:   # キーワードなしの検索では targets を付けない
@@ -283,7 +283,7 @@ async def search(q: str = "", limit: int = 10, offset: int = 0, prefetch: int = 
     limit = max(1, min(limit, 20))
     offset = max(0, min(offset, 1000))
 
-    key = (q, limit, offset)
+    key = (q, limit, offset, days, exact)
     cached = search_cache.get(key)
     if cached and time.time() - cached[0] < SEARCH_CACHE_TTL:
         results = cached[1]
