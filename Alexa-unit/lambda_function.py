@@ -100,6 +100,10 @@ MAX_QUEUE = 40              # キューがこれを超えたら、再生済み�
 KEEP_HISTORY = 10           # 捨てるとき、「前の曲」用に残す曲数
 RECENT_LIMIT = 100          # 直近に出した曲(重複を避ける)の記憶数
 
+# ランキング(サーバー検索の期間・タグ指定で作る自作ランキング)
+RANKING_GENRES = {"総合": None, "ボーカロイド": "VOCALOID"}   # ジャンル名 -> タグ
+RANKING_TERMS = {"日間": 1, "週間": 7, "月間": 30}            # 期間名 -> 日数
+
 _server_cfg = None
 _server_cfg_loaded_at = 0
 
@@ -521,11 +525,27 @@ def make_subtitle(views, duration):
     return " / ".join(parts)
 
 
-def search_server(query, offset=0, prefetch=None, timeout=SEARCH_TIMEOUT):
+def slot_canonical(slot):
+    """スロットの値を、同義語を正規の値に直して返す。認識できなければ None"""
+    try:
+        for auth in slot.resolutions.resolutions_per_authority:
+            code = getattr(auth.status.code, "value", auth.status.code)
+            if code == "ER_SUCCESS_MATCH":
+                return auth.values[0].value.name
+    except AttributeError:
+        pass
+    return None
+
+
+def search_server(query, offset=0, prefetch=None, timeout=SEARCH_TIMEOUT, days=0, exact=False):
     """サーバー(ニコニコ)で検索して、キューに入れる曲の情報を返す。失敗したら例外"""
     params = {"q": query, "limit": SEARCH_LIMIT, "offset": offset}
     if prefetch is not None:
         params["prefetch"] = prefetch
+    if days:
+        params["days"] = days
+    if exact:
+        params["exact"] = "true"
     res = server_get("/api/search?" + urllib.parse.urlencode(params), timeout)
     songs = []
     for d in res.get("results", []):
@@ -571,7 +591,7 @@ def refill_radio(state, current_id):
     page = pick_next_page(radio, state["shuffle"])
     try:
         # 先読みはこちらで行うので、サーバーには頼まない(prefetch=0)
-        found = search_server(radio["q"], offset=page * RADIO_PAGE_SIZE, prefetch=0, timeout=REFILL_TIMEOUT)
+        found = search_server(radio["q"], offset=page * RADIO_PAGE_SIZE, prefetch=0, timeout=REFILL_TIMEOUT, days=radio.get("days", 0), exact=radio.get("exact", False))
     except Exception as e:
         logger.warning("曲を足せませんでした: %s", e)
         return False
@@ -608,6 +628,41 @@ class StartPlaybackHandler(AbstractRequestHandler):
         save_state(handler_input, state)
         speech = "シャッフルで再生します。" if state["shuffle"] else "再生します。"
         return play_track(handler_input, speech, state["order"][0])
+
+
+class RankingPlayIntentHandler(AbstractRequestHandler):
+    """「ボーカロイドの週間ランキングを流して」→ ランキングの曲をエンドレスで再生する"""
+    def can_handle(self, handler_input):
+        return is_intent_name("RankingPlayIntent")(handler_input)
+
+    def handle(self, handler_input):
+        slots = handler_input.request_envelope.request.intent.slots or {}
+        genre = slot_canonical(slots.get("genre")) or "総合"
+        term = slot_canonical(slots.get("term")) or "週間"
+        tag = RANKING_GENRES.get(genre)
+        days = RANKING_TERMS.get(term, 7)
+        builder = handler_input.response_builder
+
+        state = load_state(handler_input)
+        try:
+            found = search_server(tag or "", days=days, exact=bool(tag))
+        except Exception as e:
+            logger.error("ランキングの取得に失敗: %s", e)
+            return (builder.speak("検索サーバーに接続できません。")
+                    .set_should_end_session(True).response)
+        if not found:
+            return (builder.speak("{}の{}ランキングは見つかりませんでした。".format(genre, term))
+                    .set_should_end_session(True).response)
+
+        ids = [s["id"] for s in found]
+        state["songs"] = {s["id"]: s for s in found}
+        state["base"] = ids
+        state["order"] = make_order(state["shuffle"], first=ids[0], ids=ids)
+        state["radio"] = {"q": tag or "", "days": days, "exact": bool(tag), "used": [0], "recent": ids}   # 以降、同じランキングの曲を足し続ける
+        save_state(handler_input, state)
+        speech = "{}の{}ランキングを、{}から再生します。".format(
+            genre, term, speech_title(found[0]["title"]))
+        return play_track(handler_input, speech, ids[0], wait_sec=SEARCH_PLAY_WAIT_SEC, prefetch=False)
 
 
 class SearchPlayIntentHandler(AbstractRequestHandler):
@@ -906,6 +961,7 @@ sb.add_global_request_interceptor(LibraryInterceptor())
 sb.add_global_request_interceptor(DebugInterceptor())
 sb.add_request_handler(StartPlaybackHandler())
 sb.add_request_handler(SearchPlayIntentHandler())
+sb.add_request_handler(RankingPlayIntentHandler())
 sb.add_request_handler(ResumeIntentHandler())
 sb.add_request_handler(StopHandler())
 sb.add_request_handler(NextIntentHandler())

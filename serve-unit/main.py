@@ -10,6 +10,7 @@ import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
+from datetime import datetime, timedelta, timezone
 
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import FileResponse
@@ -21,9 +22,10 @@ SIGN_SECRET = os.environ["SIGN_SECRET"].encode()
 BASE_URL = os.environ["BASE_URL"].rstrip("/")
 URL_TTL = int(os.environ.get("URL_TTL", 6 * 3600))  # 署名付きURLの有効秒数
 
-
 VIDEO_ID_RE = re.compile(r"^(sm|nm|so)?\d{1,12}$")
 YTDLP = [sys.executable, "-m", "yt_dlp"]
+
+JST = timezone(timedelta(hours=9))
 
 
 # --- ブラックリスト(ログインが必要・削除済みなど、取得できない動画) ---
@@ -164,11 +166,10 @@ async def status(video_id: str, x_api_key: str = Header(default=None)):
     return {"status": "processing" if task and not task.done() else "none"}
 
 
-def snapshot_search(q: str, limit: int, offset: int = 0):
+def snapshot_search(q: str, limit: int, offset: int = 0, days: int = 0, exact: bool = False):
     """検索APIを呼ぶ(待ち時間のある処理なので、別スレッドで実行する)"""
     params = [
         ("q", q),
-        ("targets", "title,tags"),
         ("fields", "contentId,title,thumbnailUrl,lengthSeconds,viewCounter"),
         ("filters[lengthSeconds][gte]", str(SEARCH_MIN_LEN)),
         ("filters[lengthSeconds][lte]", str(SEARCH_MAX_LEN)),
@@ -177,6 +178,11 @@ def snapshot_search(q: str, limit: int, offset: int = 0):
         ("_offset", str(offset)),      # ← 追加
         ("_context", SEARCH_CONTEXT),
     ]
+    if q:   # キーワードなしの検索では targets を付けない
+        params.append(("targets", "tagsExact" if exact else "title,tags"))
+    if days > 0:   # 指定した日数以内に投稿された動画だけにする(ランキング用)
+        since = datetime.now(JST) - timedelta(days=days)
+        params.append(("filters[startTime][gte]", since.strftime("%Y-%m-%dT%H:%M:%S+09:00")))
     req = urllib.request.Request(
         SEARCH_URL + "?" + urllib.parse.urlencode(params),
         headers={"User-Agent": SEARCH_CONTEXT},
@@ -233,11 +239,12 @@ def ensure_download(video_id: str):
 
 
 @app.get("/api/search")
-async def search(q: str, limit: int = 10, offset: int = 0, prefetch: int = PREFETCH_TOP, x_api_key: str = Header(default=None)):
+async def search(q: str = "", limit: int = 10, offset: int = 0, prefetch: int = PREFETCH_TOP, days: int = 0, exact: bool = False, x_api_key: str = Header(default=None)):
     global last_search
     require_api_key(x_api_key)
     q = q.strip()
-    if not q or len(q) > 100:
+    days = max(0, min(days, 366))
+    if len(q) > 100 or (not q and days <= 0):   # キーワードなしは、期間指定のときだけ許す
         raise HTTPException(status_code=400, detail="invalid query")
     limit = max(1, min(limit, 20))
     offset = max(0, min(offset, 1000))
@@ -253,13 +260,13 @@ async def search(q: str, limit: int = 10, offset: int = 0, prefetch: int = PREFE
                 await asyncio.sleep(wait)
             last_search = time.time()
             try:
-                data = await asyncio.to_thread(snapshot_search, q, limit, offset)
+                data = await asyncio.to_thread(snapshot_search, q, limit, offset, days, exact)
             except Exception as e:
                 raise HTTPException(status_code=502, detail=f"search failed: {e}")
         results = [
             {
                 "id": d["contentId"],
-                "title": d.get("title") or d["contentId"],
+                "title": html.unescape(d.get("title") or d["contentId"]),
                 "thumbnail": d.get("thumbnailUrl"),
                 "duration": d.get("lengthSeconds"),
                 "views": d.get("viewCounter"),
